@@ -56,6 +56,8 @@ from book_to_skill.parsers.epub import (
     count_epub_chapters,
     count_epub_images,
 )
+from book_to_skill.parsers.docparse_adapter import extract_with_docparse
+from book_to_skill.openbot import build_openbot_pack
 from book_to_skill.sanitize import sanitize_extracted_text
 
 
@@ -79,8 +81,8 @@ _EPUB_IMAGE_NOTICE_THRESHOLD = 5
 # space-less run of them counts as a single "word": the same ~1000x undercount
 # #103 fixed for the BMP, one plane up.
 # The Kangxi-radical range (U+2F00-U+2FDF) is included because some Chinese
-# ebooks render ordinary Han characters — 网 as ⽹ (U+2F79), 大 as ⼤
-# (U+2F24), 一 as ⼀ (U+2F00) — as radical forms throughout the whole text;
+# ebooks render ordinary Han characters (such as 网 as ⽹ (U+2F79), 大 as ⼤
+# (U+2F24), 一 as ⼀ (U+2F00)) as radical forms throughout the whole text;
 # without it such a book still falls through to the whitespace-word branch.
 _CJK_RE = re.compile(
     r"[⼀-⿟　-〿぀-ヿ㐀-䶿一-鿿"
@@ -93,7 +95,7 @@ def estimate_tokens(text: str) -> int:
     """Estimate the token count of ``text`` with a deterministic heuristic.
 
     Latin / whitespace-delimited text is counted by words (``words /
-    WORDS_PER_TOKEN`` — the project's long-standing ratio). CJK characters are
+    WORDS_PER_TOKEN``, the project's long-standing ratio). CJK characters are
     counted directly against ``CJK_CHARS_PER_TOKEN`` because they carry little
     or no whitespace; without this a space-less Chinese/Japanese book estimates
     at a few tokens and the cost pre-flight under-reports by ~1000x. Kept
@@ -112,19 +114,19 @@ def estimate_tokens(text: str) -> int:
 # Also French/German/Italian/Dutch/Vietnamese chapter words (chapitre/kapitel/
 # capitolo/hoofdstuk/chương), matching the ToC languages added alongside. "ch.?"
 # stays last so the longer words match in full. Captures the number (bounded to
-# 1..99 — drops years like "2025.") and whatever follows it on the line, so we
+# 1..99, dropping years like "2025.") and whatever follows it on the line, so we
 # can reject prose.
 _EXPLICIT_CHAPTER = re.compile(
     r"^\s*(?:chapter|unit|lesson|module|lecture|part|chapitre|kapitel|cap[ií]tulo|capitolo|hoofdstuk|chương|ch\.?)\s*(?:(\d{1,2})|(?P<roman>[IVXLCDMivxlcdm]{1,7}))\b(?P<rest>.*)$",
     re.IGNORECASE,
 )
-# A heading's number is followed by end-of-line, punctuation (“. : - —“), or a
+# A heading's number is followed by end-of-line, punctuation (". : -" or Unicode dashes), or a
 # Capitalized title word. A lowercase continuation (“Chapter 6 explores...”,
 # “Chapter 8 are relevant...”) is prose / a cross-reference, not a heading.
 # The uppercase class is À-Þ so titles starting with Ü/Û (common in German, e.g. “Überblick”) are recognized.
-_HEADING_TAIL = re.compile(r"^\s*$|^\s*[.:\-—–]|^\s+(?![a-z])")
-# A tail that opens with a sentence period — "Chapter 4. References are
-# indicated by the `&` symbol…", "Chapter 17.) We have seen…" — is prose wrapped
+_HEADING_TAIL = re.compile(r"^\s*$|^\s*[.:\-\u2014\u2013]|^\s+(?![a-z])")
+# A tail that opens with a sentence period ("Chapter 4. References are
+# indicated by the `&` symbol…", "Chapter 17.) We have seen…") is prose wrapped
 # at the column limit, unless it reads like a title. Two shapes, measured on the
 # Rust Book sources (rust-lang/book, MIT OR Apache-2.0, 112 files) where the
 # numeric scan accepted 13 lines and every one of them was prose or code:
@@ -142,7 +144,7 @@ _SENTENCE_END = re.compile(r"[.!?…:;\"'”’)\]]\s*$")
 
 
 # Roman-numeral chapter heading: "I: Loomings", "II. The Carpet-Bag".
-# Uppercase alone at line start is safe — no common English word is a valid
+# Uppercase alone at line start is safe: no common English word is a valid
 # uppercase Roman numeral.  Lowercase ("i: Loomings") is only accepted inside
 # a markdown heading ("## i. introduction") to avoid false positives from
 # words that happen to be valid Roman numerals ("vi: the editor" → 6).
@@ -156,10 +158,10 @@ _ROMAN_VALUES = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000
 _MD_HEADING_PREFIX = re.compile(r"^(#{1,6}|={1,6})\s+")
 
 # Chinese chapter headings. Two common styles:
-#   1. explicit "第N章" / "第 3 回" / "第十二节" / "第一讲" — 第 + numeral + a
+#   1. explicit "第N章" / "第 3 回" / "第十二节" / "第一讲": 第 + numeral + a
 #      chapter classifier (章回卷节篇讲);
 #   2. a Markdown heading led by a CJK ordinal and a separator, e.g.
-#      "## 一 · 缘起" or "## 第一讲" — common in CJK ebooks and lecture notes.
+#      "## 一 · 缘起" or "## 第一讲", common in CJK ebooks and lecture notes.
 # Scoped to CJK numerals, so Latin/Roman detection above is completely unaffected
 # (e.g. "## 5 Setup" is still not treated as a heading here). detect_structure()
 # dedupes by number, so a "##" heading and a repeated "###" sub-ordinal collapse
@@ -173,7 +175,7 @@ _CN_NUM_CLASS = "〇零一二两三四五六七八九十百千"
 
 # Kangxi-radical numerals → CJK ideograph numerals. Some Chinese ebooks
 # (e.g. certain e-reader platforms) encode numerals as Kangxi radicals from
-# the U+2F00 block instead of CJK unified ideographs — "第⼀章" with
+# the U+2F00 block instead of CJK unified ideographs: "第⼀章" with
 # U+2F00 (⼀) rather than U+4E00 (一). NFKC does not map these, so normalize
 # them explicitly before chapter detection. Only numerals that exist as
 # Kangxi radicals are listed (三/四/五/六/七/九 have no radical form).
@@ -183,7 +185,7 @@ _KANGXI_NUMERAL_TRANS = {
     0x2F0B: ord("八"),  # ⼋ KANGXI RADICAL EIGHT
     0x2F17: ord("十"),  # ⼗ KANGXI RADICAL TEN
 }
-# Full-width Arabic digits (U+FF10–U+FF19) are common in Japanese typesetting,
+# Full-width Arabic digits (U+FF10-U+FF19) are common in Japanese typesetting,
 # e.g. "第１章". int() already parses them (str.isdigit() is True), so only the
 # regex character classes need to accept them.
 _FW_DIGITS = "０-９"
@@ -191,7 +193,7 @@ _CN_CHAPTER = re.compile(rf"^\s*第\s*([0-9{_FW_DIGITS}{_CN_NUM_CLASS}]+)\s*[章
 _MD_CN_HEADING = re.compile(rf"^#{{1,6}}\s+第?\s*([{_FW_DIGITS}{_CN_NUM_CLASS}]+)\s*[·、.:：章回卷节篇讲]")
 
 # Thai chapter headings: "บทที่ 3", "บทที่ ๑๒", "ตอนที่ ๘๗", "ภาคที่ 2".
-# Thai digits (U+0E50-U+0E59) are positional like Arabic — unlike the Chinese
+# Thai digits (U+0E50-U+0E59) are positional like Arabic; unlike the Chinese
 # numerals above they need no unit composition, only a digit remap. Optional
 # Markdown "#" prefix so "## บทที่ ๑" is recognized in converted ebooks.
 _TH_DIGITS = "๐-๙"
@@ -202,7 +204,7 @@ _TH_CHAPTER = re.compile(
 
 # Hindi (Devanagari) chapter headings: "अध्याय 1", "अध्याय १", "## अध्याय 2".
 # अध्याय ("chapter") + a number. Devanagari digits (U+0966-U+096F) are positional
-# like Arabic, so — as with Thai — only a digit remap is needed, no composition.
+# like Arabic, so, as with Thai, only a digit remap is needed, no composition.
 # Optional Markdown "#" prefix so "## अध्याय १" is recognized in converted ebooks.
 # Scoped to the digit form (not word ordinals like "पहला अध्याय") and requiring a
 # number keeps prose that merely uses the word अध्याय from matching.
@@ -272,8 +274,8 @@ _SI_CHAPTER = re.compile(
 )
 
 # Telugu chapter headings: "అధ్యాయము 1", "అధ్యాయం ౧", "## అధ్యాయం 2".
-# The chapter word has two common spellings — అధ్యాయము (formal) and అధ్యాయం
-# (modern), sharing the stem అధ్యాయ — so both endings are matched. Telugu digits
+# The chapter word has two common spellings, అధ్యాయము (formal) and అధ్యాయం
+# (modern), sharing the stem అధ్యాయ, so both endings are matched. Telugu digits
 # (U+0C66-U+0C6F) are positional like the other Indic blocks above, so only a
 # digit remap is needed. Requiring the full word then a number keeps prose (or an
 # inflected form like "అధ్యాయంలో", a different suffix) from matching.
@@ -295,8 +297,8 @@ _KN_CHAPTER = re.compile(
 )
 
 # Malayalam chapter headings: "അധ്യായം 1", "അധ്യായം ൧", "## അദ്ധ്യായം 2".
-# The chapter word has two common spellings — അധ്യായം (modern) and അദ്ധ്യായം
-# (older ദ്ധ orthography), differing only in that conjunct — so both stems are
+# The chapter word has two common spellings, അധ്യായം (modern) and അദ്ധ്യായം
+# (older ദ്ധ orthography), differing only in that conjunct, so both stems are
 # matched. Malayalam digits (U+0D66-U+0D6F) are positional like the other Indic
 # blocks above, so only a digit remap is needed. Requiring the full word
 # (including the final ം) then a number keeps prose that merely uses an
@@ -308,8 +310,8 @@ _ML_CHAPTER = re.compile(
 )
 
 # Gujarati chapter headings: "પ્રકરણ 1", "અધ્યાય ૧", "## પ્રકરણ 2".
-# Gujarati uses two distinct words for "chapter" — પ્રકરણ (common in modern
-# books) and અધ્યાય (classical/religious) — so both are matched. અધ્યાય shares
+# Gujarati uses two distinct words for "chapter", પ્રકરણ (common in modern
+# books) and અધ્યાય (classical/religious), so both are matched. અધ્યાય shares
 # its transliteration with Devanagari अध्याय (the Hindi block above) but not its
 # codepoints (U+0A85.. vs U+0905..), so the two scripts cannot collide. Gujarati
 # digits (U+0AE6-U+0AEF) are positional like the other Indic blocks above, so
@@ -323,8 +325,8 @@ _GU_CHAPTER = re.compile(
 )
 
 # Punjabi (Gurmukhi) chapter headings: "ਕਾਂਡ 1", "ਅਧਿਆਇ ੧", "## ਕਾਂਡ 2".
-# Like Gujarati above, Punjabi uses two distinct words for "chapter" — ਕਾਂਡ
-# (usual in books) and ਅਧਿਆਇ — so both are matched. ਅਧਿਆਇ resembles Gujarati
+# Like Gujarati above, Punjabi uses two distinct words for "chapter", ਕਾਂਡ
+# (usual in books) and ਅਧਿਆਇ, so both are matched. ਅਧਿਆਇ resembles Gujarati
 # અધ્યાય and Devanagari अध्याय but the scripts are disjoint (Gurmukhi
 # U+0A00-U+0A7F, Gujarati U+0A80-U+0AFF, Devanagari U+0900-U+097F), so none of
 # the three patterns can see another's text. Gurmukhi digits (U+0A66-U+0A6F) are
@@ -338,8 +340,8 @@ _PA_CHAPTER = re.compile(
 )
 
 # Russian (Cyrillic) chapter headings: "Глава 1", "ГЛАВА 12", "## Глава 2".
-# "Глава" ("chapter") + a number. Cyrillic uses ordinary Arabic digits, so —
-# unlike the Devanagari/Bengali blocks above — no digit remap is needed. A
+# "Глава" ("chapter") + a number. Cyrillic uses ordinary Arabic digits, so
+# (unlike the Devanagari/Bengali blocks above) no digit remap is needed. A
 # dedicated matcher (rather than adding the word to _EXPLICIT_CHAPTER) is used
 # because that alternation is Latin-only and its number would still be read
 # there. Requiring whitespace then a number keeps prose that merely uses an
@@ -347,8 +349,8 @@ _PA_CHAPTER = re.compile(
 _RU_CHAPTER = re.compile(r"^\s*(?:#{1,6}\s+)?глава\s+([0-9]+)\b", re.IGNORECASE)
 
 # Greek chapter headings: "Κεφάλαιο 1", "ΚΕΦΑΛΑΙΟ 12", "## Κεφάλαιο 2".
-# "Κεφάλαιο" ("chapter") + a number. Greek uses ordinary Arabic digits, so — like
-# the Russian block above — no digit remap is needed. The 4th letter is written
+# "Κεφάλαιο" ("chapter") + a number. Greek uses ordinary Arabic digits, so (like
+# the Russian block above) no digit remap is needed. The 4th letter is written
 # [άα] because all-caps Greek drops the accent ("ΚΕΦΑΛΑΙΟ" has plain Α, not Ά),
 # and case-folding alone would not bridge Ά↔Α. Requiring whitespace then a number
 # keeps prose that merely uses the word (also "capital", "Το κεφάλαιο αυτό…") from
@@ -361,7 +363,7 @@ _EL_CHAPTER = re.compile(r"^\s*(?:#{1,6}\s+)?κεφ[άα]λαιο\s+([0-9]+)\b",
 # does not affect the pattern: the regex reads the logical order stored in the
 # file, which is פ-ר-ק then the number, and sanitize_extracted_text() removes any
 # bidi wrapper (RLM/RLE/PDF) before detect_structure() sees the line. Requiring
-# whitespace then a number keeps prose from matching — the word also means
+# whitespace then a number keeps prose from matching: the word also means
 # "joint", and the prefixed and plural forms ("בפרק", "פרקים") are not followed by
 # a number. Gematria numbering ("פרק א"), common in religious texts, is a separate
 # letter-to-number mapping and is deliberately not handled here.
@@ -369,12 +371,12 @@ _HE_CHAPTER = re.compile(r"^\s*(?:#{1,6}\s+)?פרק\s+([0-9]+)\b")
 
 # Armenian chapter headings: "Գլուխ 1", "ԳԼՈՒԽ 12", "## Գլուխ 2".
 # "Գլուխ" ("chapter") + a number, with ordinary Arabic digits so no remap is
-# needed. Armenian is bicameral and — unlike Greek above — its case mapping
+# needed. Armenian is bicameral and, unlike Greek above, its case mapping
 # round-trips exactly ("Գլուխ".upper() == "ԳԼՈՒԽ" letter for letter), so plain
 # re.IGNORECASE is enough and no letter class is required. The word also means
 # "head", so requiring *whitespace* then a number does the guarding: an
 # inflected form elides the ու stem vowel ("գլխում") and so shares no prefix,
-# and the plural keeps the word intact, which is why \s+ matters — it stops
+# and the plural keeps the word intact, which is why \s+ matters: it stops
 # "Գլուխներ 5" ("chapters 5") from reading as chapter 5.
 _HY_CHAPTER = re.compile(r"^\s*(?:#{1,6}\s+)?գլուխ\s+([0-9]+)\b", re.IGNORECASE)
 
@@ -396,17 +398,17 @@ _KO_CHAPTER = re.compile(
 
 # Persian chapter headings: "فصل ۱", "فصل اول", "بخش ۲: مفاهیم",
 # "فصل بیست و یکم", "فصل سی و چهارمخداحافظ…" (PDF glue on long forms).
-# Labels are فصل / بخش. Digits may be ASCII, Persian (U+06F0–U+06F9), or
-# Arabic-Indic (U+0660–U+0669); int() parses all three. Word numerals use a
-# small ordinal map (1–34) with longest-prefix matching so compounds
+# Labels are فصل / بخش. Digits may be ASCII, Persian (U+06F0-U+06F9), or
+# Arabic-Indic (U+0660-U+0669); int() parses all three. Word numerals use a
+# small ordinal map (1-34) with longest-prefix matching so compounds
 # ("بیست و یکم") and teens ("یازدهم") stay maintainable. Markdown "#" prefixes
 # are handled by `_chapter_number`'s second pass (Issue #91).
 #
 # Trailing rules (Persian has no letter case for a Latin-style `_HEADING_TAIL`):
 #   - digits: EOL / punctuation / spaced title (Korean-style);
-#   - short word ordinals 1–10: require a separator (space, punct, ZWNJ, or EOL)
+#   - short word ordinals 1-10: require a separator (space, punct, ZWNJ, or EOL)
 #     so "فصل اولویت‌ها" / "فصل اولیه" are not read as chapter 1;
-#   - teens and compounds: also allow a glued title letter — PDF extractors
+#   - teens and compounds: also allow a glued title letter; PDF extractors
 #     often drop the space, and a long ordinal is not a plausible word prefix.
 _FA_DIGITS = "۰-۹٠-٩"  # Persian then Arabic-Indic
 _FA_ONES = (
@@ -421,19 +423,19 @@ _FA_TEENS = (
     "شانزدهم", "هفدهم", "هجدهم", "نوزدهم",
 )
 _FA_ONES_SET = frozenset(_FA_ONES)
-# After a short (1–10) word ordinal: end, whitespace, punctuation, or ZWNJ.
-_FA_SHORT_ORDINAL_TAIL = re.compile(r"^(?:$|\s|[.:\-—–：]|\u200c)")
+# After a short (1-10) word ordinal: end, whitespace, punctuation, or ZWNJ.
+_FA_SHORT_ORDINAL_TAIL = re.compile(r"^(?:$|\s|[.:\-\u2014\u2013：]|\u200c)")
 
 
 def _fa_ordinal_map() -> dict[str, int]:
-    """Persian chapter ordinals 1–34, including common spelling variants."""
+    """Persian chapter ordinals 1-34, including common spelling variants."""
     m: dict[str, int] = {}
     for i, w in enumerate(_FA_ONES, 1):
         m[w] = i
     for i, w in enumerate(_FA_TEENS, 11):
         m[w] = i
     m["هیجدهم"] = 18  # common alternate spelling of هجدهم
-    # Fused "بیستم" only — "بیست ام" / "بیست‌ام" are not common spellings
+    # Fused "بیستم" only; "بیست ام" / "بیست‌ام" are not common spellings
     # (unlike "سی ام" / "سی‌ام" for 30), so they stay unmapped on purpose.
     m["بیستم"] = 20
     m["سی ام"] = 30
@@ -457,11 +459,11 @@ _FA_ORDINAL_KEYS = sorted(_FA_ORDINALS, key=len, reverse=True)
 _FA_LABEL_REST = re.compile(r"^\s*(?:فصل|بخش)\s+(.*)$")
 _FA_DIGIT_HEAD = re.compile(rf"^([0-9{_FA_DIGITS}]+)(.*)$")
 # Digit form: same idea as the Korean trailing guard (no Latin case to lean on).
-_FA_DIGIT_TAIL = re.compile(r"^(?:\s*$|[.:\-—–：]|\s+\S)")
+_FA_DIGIT_TAIL = re.compile(r"^(?:\s*$|[.:\-\u2014\u2013：]|\s+\S)")
 
 
 def _fa_chapter_number(s: str) -> int | None:
-    """Return a Persian chapter number (1–99 digits / 1–34 words) or None."""
+    """Return a Persian chapter number (1-99 digits / 1-34 words) or None."""
     m = _FA_LABEL_REST.match(s)
     if not m:
         return None
@@ -476,7 +478,7 @@ def _fa_chapter_number(s: str) -> int | None:
         if not rest.startswith(key):
             continue
         tail = rest[len(key):]
-        # Short 1–10 ordinals need a separator; teens/compounds may be PDF-glued.
+        # Short 1-10 ordinals need a separator; teens/compounds may be PDF-glued.
         if key in _FA_ONES_SET and _FA_SHORT_ORDINAL_TAIL.match(tail) is None:
             return None
         return _FA_ORDINALS[key]
@@ -487,10 +489,10 @@ def _fa_chapter_number(s: str) -> int | None:
 # line (^\s*X\s*$) so an inline "the contents of this chapter" never matches.
 _TOC_HEADERS = (
     "table of contents", "contents", "índice", "sumário",   # EN / ES / PT
-    "sumario",                                              # PT (no accent — OCR / accent-stripped, like indice below)
+    "sumario",                                              # PT (no accent, OCR / accent-stripped, like indice below)
     "table des matières",                                   # French
     "inhaltsverzeichnis",                                   # German
-    "indice", "sommario",                                   # Italian (no accent — distinct from índice above)
+    "indice", "sommario",                                   # Italian (no accent, distinct from índice above)
     "inhoudsopgave",                                        # Dutch
 )
 _TOC_CJK_PATTERN = r"目[ \t\u3000]*(?:录|錄|次)"
@@ -547,7 +549,7 @@ def _is_non_chapter_section(title: str) -> bool:
 
 # ATX-style heading: "# Title", "## Section", AsciiDoc "= Title", "== Section".
 # The required space after the marker distinguishes an AsciiDoc "== X" from a
-# reStructuredText underline "=====" (no space) — the latter is intentionally
+# reStructuredText underline "=====" (no space); the latter is intentionally
 # ignored (RST underline headings are out of scope).
 _ATX_HEADING = re.compile(r"^(#{1,6}|={1,6})\s+(.+?)\s*#*$")
 # Setext/RST underline: a full line of "=" (level 1) or "-" (level 2), length
@@ -565,7 +567,7 @@ def _closed_fence_line_numbers(lines: list[str]) -> set[int]:
 
     A fence that never closes is treated as ordinary text rather than swallowing
     everything after it. Extraction routinely loses a closing fence, and a book
-    about Markdown can simply contain a stray one — and the old live-toggling
+    about Markdown can simply contain a stray one, and the old live-toggling
     scan then dropped every heading from that point to the end of the document.
     Counting a handful of code lines as prose is a far cheaper mistake than
     losing most of a book's structure.
@@ -635,7 +637,7 @@ def _structural_chapter_headings(text: str) -> list[str]:
     Recognizes ATX headings ("# Title", "== Section") and setext/RST underline
     headings (a title line directly above a row of "=" or "-"). Groups distinct
     (case-normalized) titles by depth and returns the count at the shallowest
-    depth with >= 2 distinct titles — this selects the real chapter level in the
+    depth with >= 2 distinct titles; this selects the real chapter level in the
     common "# Book Title / ## Chapter" layout where the top level appears once.
 
     Guards against false positives: headings inside fenced code blocks are
@@ -711,7 +713,7 @@ def _structural_chapter_headings(text: str) -> list[str]:
         if len(levels[depth]) >= 2:
             return list(levels[depth].values())
     # No level has >= 2 distinct headings: a thin doc (e.g. one heading per
-    # level). Count them all — this path runs only as a fallback when numeric
+    # level). Count them all: this path runs only as a fallback when numeric
     # chapter detection already found zero, so it cannot inflate real books.
     return [
         title
@@ -776,7 +778,7 @@ def _is_prose_period_tail(tail: str, prev_line: str | None) -> bool:
 
     The context decides first: a line that stands on its own (nothing above it,
     or the line above ends a sentence) keeps its heading. When the paragraph
-    continues into the line, the tail must read like a title — a bare
+    continues into the line, the tail must read like a title: a bare
     "Chapter 6." and a clause of more than `_TITLE_TAIL_MAX_WORDS` words are the
     sentence that wrapped. (Issue #237)
     """
@@ -796,7 +798,7 @@ def _match_chapter_number(
 
     `prev_line` is the line directly above (None when it is blank or inside a
     fenced block); it is consulted only for a bare period tail. `heading_marked`
-    says the line carried an explicit "#"/"==" prefix before it was stripped —
+    says the line carried an explicit "#"/"==" prefix before it was stripped;
     an explicit heading is trusted as it stands, so "## Chapter 4. References
     are indicated by the `&` symbol…" keeps counting. (Issue #237)
     """
@@ -922,7 +924,7 @@ def _chapter_number(line: str, prev_line: str | None = None) -> int | None:
     Armenian ("Գլուխ 1", "ԳԼՈՒԽ 12", "## Գլուխ 2"),
     Korean ("제1장 총칙", "## 제4장 근로시간과 휴식"), and
     Persian ("فصل ۱", "فصل اول", "فصل بیست و یکم", "بخش ۲: مفاهیم",
-    "## فصل ۱: مقدمه", PDF-glued "فصل سی و چهارمخداحافظ…") heading styles — each
+    "## فصل ۱: مقدمه", PDF-glued "فصل سی و چهارمخداحافظ…") heading styles, each
     optionally preceded by a Markdown/AsciiDoc heading marker
     ("## Chapter 1" is a chapter heading just like "Chapter 1").
     """
@@ -930,7 +932,7 @@ def _chapter_number(line: str, prev_line: str | None = None) -> int | None:
     if match is not None:
         return match
     # Second pass: a Markdown/AsciiDoc heading prefix ("## Chapter 1",
-    # "== Section") hides the heading from the matchers above — the CJK
+    # "== Section") hides the heading from the matchers above; the CJK
     # matchers tolerate the prefix inline but the Latin/Thai/Korean ones anchor
     # on the line start. Strip the prefix and retry so --mode technical
     # (Docling emits headings as Markdown) detects the same chapters as
@@ -1243,18 +1245,78 @@ def parse_arguments(argv: list[str]) -> tuple[list[str], str, str]:
             i += 1
         elif arg == "--pdf-page-sidecar":
             i += 1
+        elif arg in ("--difficult-tier", "--max-credits", "--pack-openbot"):
+            # These flags carry a value; consume it so it never lands in the
+            # input path list and never triggers the unknown flag warning.
+            if i + 1 < len(args) and not args[i + 1].startswith("--"):
+                i += 2
+            else:
+                i += 1
+        elif arg in ("--confirm-credits", "--local-only"):
+            i += 1
         elif arg.startswith("-"):
-            print(f"WARNING: Unknown flag '{arg}' — ignoring it.", file=sys.stderr)
+            print(f"WARNING: Unknown flag '{arg}', ignoring it.", file=sys.stderr)
             i += 1
         else:
             input_paths.append(arg)
             i += 1
             
     install_mode = normalize_install_mode(argv)
-    if extraction_mode not in ("technical", "text"):
+    if extraction_mode not in ("technical", "text", "docparse"):
         extraction_mode = "text"
         
     return input_paths, extraction_mode, install_mode
+
+
+def parse_extended_flags(argv: list[str]) -> dict:
+    """Parse the docparse and OpenBot flags that `parse_arguments` only skips.
+
+    The flags stay out of the input path list, so they are read here in a
+    second pass. Defaults match the docparse adapter defaults.
+    """
+    flags = {
+        "difficult_tier": "auto",
+        "max_credits": 500,
+        "confirm_credits": False,
+        "local_only": False,
+        "pack_openbot": None,
+    }
+
+    args = argv[1:]
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--difficult-tier":
+            if i + 1 < len(args):
+                flags["difficult_tier"] = args[i + 1]
+                i += 2
+            else:
+                i += 1
+        elif arg == "--max-credits":
+            if i + 1 < len(args):
+                try:
+                    flags["max_credits"] = int(args[i + 1])
+                except ValueError:
+                    flags["max_credits"] = 500
+                i += 2
+            else:
+                i += 1
+        elif arg == "--confirm-credits":
+            flags["confirm_credits"] = True
+            i += 1
+        elif arg == "--local-only":
+            flags["local_only"] = True
+            i += 1
+        elif arg == "--pack-openbot":
+            if i + 1 < len(args):
+                flags["pack_openbot"] = args[i + 1]
+                i += 2
+            else:
+                i += 1
+        else:
+            i += 1
+
+    return flags
 
 
 def resolve_input_files(paths: list[str]) -> list[Path]:
@@ -1317,7 +1379,7 @@ def resolve_input_files(paths: list[str]) -> list[Path]:
 
 
 def _sha256_file(path: str) -> str:
-    """Streaming sha256 — constant memory for multi-GB sources."""
+    """Streaming sha256 with constant memory for multi-GB sources."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -1328,12 +1390,12 @@ def _sha256_file(path: str) -> str:
 def reuse_is_safe(current_inputs, metadata, current_mode):
     """Decide whether an interrupted run's extraction workdir is safe to resume.
 
-    current_inputs: list of (path, fingerprint) — fingerprint is the sha256
+    current_inputs: list of (path, fingerprint), where fingerprint is the sha256
     hexdigest of each file as it exists NOW, recomputed by the caller
     (hashlib.sha256(path.read_bytes()).hexdigest(); _sha256_file is available
     for streaming on large files). Size is deliberately NOT part of matching:
     metadata.json only records file_size_mb rounded to 2 decimals, so an
-    exact-size comparison is unimplementable — the fingerprint subsumes size
+    exact-size comparison is unimplementable, and the fingerprint subsumes size
     entirely.
 
     metadata: the recorded run's metadata dict (parsed metadata.json).
@@ -1343,8 +1405,8 @@ def reuse_is_safe(current_inputs, metadata, current_mode):
       - metadata["workdir"] exists and is a directory
       - metadata["extraction_mode"] == current_mode
       - the recorded sources match the current inputs one-to-one on
-        filename AND sha256 — the recomputed fingerprints vs the recorded ones
-    Anything else: (False, reason) — the caller must start a fresh
+        filename AND sha256 (the recomputed fingerprints vs the recorded ones)
+    Anything else: (False, reason); the caller must start a fresh
     extraction (or ask the user when unsure), never resume.
     """
     if not isinstance(metadata, dict):
@@ -1378,7 +1440,7 @@ def reuse_is_safe(current_inputs, metadata, current_mode):
         recorded_hash = src.get("sha256")
         if not recorded_hash:
             return False, (
-                f"no recorded fingerprint for {filename} — legacy metadata "
+                f"no recorded fingerprint for {filename}: legacy metadata "
                 "(recorded before fingerprints existed)"
             )
         recorded_pairs.append((filename, recorded_hash))
@@ -1400,7 +1462,12 @@ def reuse_is_safe(current_inputs, metadata, current_mode):
     return True, "workdir intact and all sources match the current inputs"
 
 
-def extract_single_file(input_path: Path, extraction_mode: str, install_mode: str) -> dict:
+def extract_single_file(
+    input_path: Path,
+    extraction_mode: str,
+    install_mode: str,
+    docparse_opts: dict | None = None,
+) -> dict:
     """Extract text and metadata from a single file path."""
     input_str = str(input_path)
 
@@ -1414,7 +1481,7 @@ def extract_single_file(input_path: Path, extraction_mode: str, install_mode: st
     #
     # Every failure in this function has to surface as ExtractionError: the
     # batch loop in main() catches only that, and anything else aborts the whole
-    # run — including the sources that would have extracted fine. An unreadable
+    # run, including the sources that would have extracted fine. An unreadable
     # or unopenable file is a per-source problem, so translate it here. (The
     # ZipFile branch below already does this for OSError.)
     if ext not in SUPPORTED_EXTENSIONS:
@@ -1465,6 +1532,7 @@ def extract_single_file(input_path: Path, extraction_mode: str, install_mode: st
     pages = 0
     pages_label = "sections"
     images_dropped = None
+    docparse_telemetry: dict | None = None
     
     if ext == ".epub":
         print(f"Extracting EPUB: {input_str}")
@@ -1504,75 +1572,85 @@ def extract_single_file(input_path: Path, extraction_mode: str, install_mode: st
             )
     elif ext == ".pdf":
         print(f"Extracting PDF: {input_str}")
-        if looks_image_only(input_str):
-            raise ExtractionError(
-                f"{input_path.name} looks like a scanned (image-only) PDF: its first pages "
-                "contain no extractable text, only images.\n"
-                "Run OCR on it first, then retry:\n"
-                "  ocrmypdf input.pdf output.pdf"
+        if extraction_mode == "docparse":
+            print("Mode: docparse (LiteParse local-first + LlamaParse OCRia-nano-1 + OCRia-1.5)...")
+            text, docparse_telemetry = extract_with_docparse(
+                input_str,
+                workdir=OUTPUT_DIR / "docparse" / input_path.stem,
+                **(docparse_opts or {}),
             )
-        if extraction_mode == "technical":
-            print("Mode: technical — using Docling (layout-aware)...")
-            try:
-                text = extract_with_docling(input_str)
-            except Exception as exc:
-                fallback_reason = "docling_failed"
-                print(
-                    f"WARNING: Docling failed ({type(exc).__name__}: {exc}); "
-                    "using the PDF text fallback chain.",
-                    file=sys.stderr,
+            if not text or not text.strip():
+                raise ExtractionError(f"docparse returned no text for {input_path.name}")
+            method = docparse_telemetry.get("method", "docparse")
+        else:
+            if looks_image_only(input_str):
+                raise ExtractionError(
+                    f"{input_path.name} looks like a scanned (image-only) PDF: its first pages "
+                    "contain no extractable text, only images.\n"
+                    "Run OCR on it first, then retry:\n"
+                    "  ocrmypdf input.pdf output.pdf"
                 )
-                text = None
-            if text and text.strip():
-                method = "docling"
-                print("OK")
-            else:
-                if fallback_reason is None:
-                    if text is None:
-                        fallback_reason = "docling_unavailable"
-                        detail = "Docling is unavailable"
-                    else:
-                        fallback_reason = "docling_empty"
-                        detail = "Docling produced no text"
+            if extraction_mode == "technical":
+                print("Mode: technical, using Docling (layout-aware)...")
+                try:
+                    text = extract_with_docling(input_str)
+                except Exception as exc:
+                    fallback_reason = "docling_failed"
                     print(
-                        f"WARNING: {detail}; using the PDF text fallback chain.",
+                        f"WARNING: Docling failed ({type(exc).__name__}: {exc}); "
+                        "using the PDF text fallback chain.",
                         file=sys.stderr,
                     )
-                extraction_mode = "text"
-                
-        if extraction_mode == "text" or not text:
-            print("Mode: text — using pdftotext...")
-            print("Trying pdftotext...", end=" ", flush=True)
-            text = extract_with_pdftotext(input_str)
-
-            if text and text.strip():
-                method = "pdftotext"
-                print("OK")
-            else:
-                print("not available")
-                print("Trying pypdf...", end=" ", flush=True)
-                text = extract_with_pypdf(input_str)
+                    text = None
                 if text and text.strip():
-                    method = "pypdf"
+                    method = "docling"
+                    print("OK")
+                else:
+                    if fallback_reason is None:
+                        if text is None:
+                            fallback_reason = "docling_unavailable"
+                            detail = "Docling is unavailable"
+                        else:
+                            fallback_reason = "docling_empty"
+                            detail = "Docling produced no text"
+                        print(
+                            f"WARNING: {detail}; using the PDF text fallback chain.",
+                            file=sys.stderr,
+                        )
+                    extraction_mode = "text"
+
+            if extraction_mode == "text" or not text:
+                print("Mode: text, using pdftotext...")
+                print("Trying pdftotext...", end=" ", flush=True)
+                text = extract_with_pdftotext(input_str)
+
+                if text and text.strip():
+                    method = "pdftotext"
                     print("OK")
                 else:
                     print("not available")
-                    print("Trying pdfminer.six...", end=" ", flush=True)
-                    text = extract_with_pdfminer(input_str)
+                    print("Trying pypdf...", end=" ", flush=True)
+                    text = extract_with_pypdf(input_str)
                     if text and text.strip():
-                        method = "pdfminer"
+                        method = "pypdf"
                         print("OK")
                     else:
-                        print("FAILED")
-                        raise ExtractionError(
-                            "Could not extract text from PDF.\n"
-                            "Install one of: poppler-utils (pdftotext), pypdf, or pdfminer.six\n"
-                            "  sudo apt install poppler-utils\n"
-                            "  pip3 install pypdf\n"
-                            "  pip3 install pdfminer.six"
-                        )
+                        print("not available")
+                        print("Trying pdfminer.six...", end=" ", flush=True)
+                        text = extract_with_pdfminer(input_str)
+                        if text and text.strip():
+                            method = "pdfminer"
+                            print("OK")
+                        else:
+                            print("FAILED")
+                            raise ExtractionError(
+                                "Could not extract text from PDF.\n"
+                                "Install one of: poppler-utils (pdftotext), pypdf, or pdfminer.six\n"
+                                "  sudo apt install poppler-utils\n"
+                                "  pip3 install pypdf\n"
+                                "  pip3 install pdfminer.six"
+                            )
 
-                        
         pages = count_pages(input_str)
         pages_label = "pages"
     elif ext in TEXT_EXTENSIONS:
@@ -1657,6 +1735,11 @@ def extract_single_file(input_path: Path, extraction_mode: str, install_mode: st
         "images_dropped": images_dropped,
         "text": text,
         **structure,
+        **(
+            {"docparse_telemetry": docparse_telemetry}
+            if docparse_telemetry is not None
+            else {}
+        ),
     }
 
 
@@ -1758,7 +1841,7 @@ def print_intro() -> None:
 
     Printed here rather than only in SKILL.md so it shows however the agent
     invokes extraction. States who maintains the project without asking for
-    anything — the ask belongs at the end, after the work is delivered.
+    anything: the ask belongs at the end, after the work is delivered.
     """
     sys.stderr.write(
         "book-to-skill · turns a document into a structured agent skill\n"
@@ -1772,7 +1855,7 @@ def print_support_note() -> None:
 
     Deliberately at the end and deliberately conditional: the reader has just
     received something that worked, and the sentence says what the money is
-    for rather than asking for it. Never printed when extraction failed —
+    for rather than asking for it. Never printed when extraction failed:
     nobody should be asked to fund what just wasted their time.
 
     Written to stdout, with the rest of the closing report: stderr is
@@ -1815,6 +1898,13 @@ def main():
         print_usage()
         sys.exit(1)
         
+    ext_flags = parse_extended_flags(sys.argv)
+
+    if ext_flags["pack_openbot"]:
+        result = build_openbot_pack(Path(ext_flags["pack_openbot"]))
+        print(json.dumps(result, indent=2))
+        sys.exit(0)
+
     raw_input_paths, extraction_mode, install_mode = parse_arguments(sys.argv)
     
     if not raw_input_paths:
@@ -1833,9 +1923,17 @@ def main():
     combined_texts = []
     errors = []
     
+    docparse_opts = {k: v for k, v in ext_flags.items() if k != "pack_openbot"}
+    
     for file_path in input_files:
         try:
-            res = extract_single_file(file_path, extraction_mode, install_mode)
+            res = (
+                extract_single_file(
+                    file_path, extraction_mode, install_mode, docparse_opts=docparse_opts
+                )
+                if extraction_mode == "docparse"
+                else extract_single_file(file_path, extraction_mode, install_mode)
+            )
         except ExtractionError as exc:
             print(f"WARNING: Skipping {file_path.name}: {exc}", file=sys.stderr)
             errors.append((file_path, str(exc)))
@@ -1980,7 +2078,12 @@ def main():
                     if "chapter_titles" in src
                     else {}
                 ),
-                "has_toc": src["has_toc"]
+                "has_toc": src["has_toc"],
+                **(
+                    {"docparse_telemetry": src["docparse_telemetry"]}
+                    if "docparse_telemetry" in src
+                    else {}
+                )
             }
             for src in extracted_sources
         ],
@@ -1991,7 +2094,7 @@ def main():
     # ensure_ascii=False, so any non-ASCII chapter heading, filename or path
     # reaches the encoder verbatim. Without it, write_text() falls back to the
     # locale encoding and raises UnicodeEncodeError on a Windows cp1252 host or
-    # under LC_ALL=C — after every source has already been extracted.
+    # under LC_ALL=C, after every source has already been extracted.
     OUTPUT_META.write_text(
         json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8"
     )
@@ -2019,13 +2122,13 @@ def main():
         # is a detection failure far more often than it is a one-chapter book,
         # and it is invisible in the output it produces.
         print(
-            "   WARN    : only one section found in a document this long — chapter "
+            "   WARN    : only one section found in a document this long; chapter "
             "detection likely failed; check the headings before generating."
         )
     print(f"   ToC     : {'yes' if consolidated_structure['has_toc'] else 'not detected'}")
     if not consolidated_structure["has_toc"]:
         print(
-            "   WARN    : No table of contents detected — chapter mapping in Step 3 "
+            "   WARN    : No table of contents detected; chapter mapping in Step 3 "
             "will rely on heading scan only, which may miss or duplicate sections."
         )
     print(f"\n   Workdir -> {OUTPUT_DIR}")

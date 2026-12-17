@@ -23,6 +23,18 @@ def main():
             # Ignore if the stream does not support reconfigure (e.g. mock streams during testing)
             pass
 
+    # `pack-openbot <skill_dir>` builds the shipping pack of a generated skill.
+    # It runs before the extractor path so it never touches the work directory.
+    if len(sys.argv) >= 3 and sys.argv[1] == "pack-openbot":
+        import json
+        from pathlib import Path
+
+        from book_to_skill.openbot import build_openbot_pack
+
+        result = build_openbot_pack(Path(sys.argv[2]))
+        print(json.dumps(result, indent=2))
+        return
+
     # pdf-inspector is an optional accelerator/trust layer. When unavailable,
     # this hook is a no-op and the legacy extraction chain behaves unchanged.
     install_pdf_inspector_hook()
