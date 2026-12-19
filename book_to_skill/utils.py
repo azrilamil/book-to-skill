@@ -1573,7 +1573,7 @@ def extract_single_file(
     elif ext == ".pdf":
         print(f"Extracting PDF: {input_str}")
         if extraction_mode == "docparse":
-            print("Mode: docparse (LiteParse local-first + LlamaParse OCRia-nano-1 + OCRia-1.5)...")
+            print("Mode: docparse (LiteParse local-first + OCRia-nano-1.5 + LlamaParse OCRia-1.7)...")
             text, docparse_telemetry = extract_with_docparse(
                 input_str,
                 workdir=OUTPUT_DIR / "docparse" / input_path.stem,

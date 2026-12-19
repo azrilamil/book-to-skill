@@ -410,7 +410,7 @@ def test_extract_single_file_docparse_mode_skips_the_image_only_gate(tmp_path, c
     assert result["extraction_method"] == "docparse_hybrid"
     assert result["docparse_telemetry"] == telemetry
     assert "Chapter 1" in result["text"]
-    assert "OCRia-nano-1 + OCRia-1.5" in capsys.readouterr().out
+    assert "OCRia-nano-1.5 + LlamaParse OCRia-1.7" in capsys.readouterr().out
 
 
 def test_extract_single_file_docparse_options_are_forwarded(tmp_path):
