@@ -15,10 +15,10 @@ Do not blur those responsibilities without a measured reason.
 
 Before changing code, read the smallest relevant set of files:
 
-1. `CONTRIBUTING.md` — contribution rules and required checks.
-2. `docs/architecture.md` — current architecture and component ownership.
-3. `SKILL.md` — only when generation behavior or generated-skill structure is in scope.
-4. `SECURITY.md` and `SECURITY-NOTICE.md` — when touching parsing, files, subprocesses, generated content, or dependencies.
+1. `CONTRIBUTING.md`: contribution rules and required checks.
+2. `docs/architecture.md`: current architecture and component ownership.
+3. `SKILL.md`: only when generation behavior or generated-skill structure is in scope.
+4. `SECURITY.md` and `SECURITY-NOTICE.md`: when touching parsing, files, subprocesses, generated content, or dependencies.
 5. Existing tests closest to the code being changed.
 
 For the progressive-disclosure research/evaluation initiative, also read:
